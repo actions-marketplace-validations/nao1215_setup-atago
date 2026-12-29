@@ -31,9 +31,10 @@ set_output() {
   fi
 }
 
-# Convert a path to the runner's native form before writing it to $GITHUB_PATH.
-# On Windows the script runs under Git Bash, so a POSIX path like /c/foo would
-# not resolve for a following PowerShell step; cygpath rewrites it to C:\foo.
+# Convert a path to the runner's native form before handing it to Windows
+# programs: $GITHUB_PATH and PowerShell's Expand-Archive. On Windows the script
+# runs under Git Bash, so a POSIX path like /c/foo would not resolve outside
+# it; cygpath rewrites it to C:\foo.
 to_github_path() {
   local dir="$1"
   if [ "${OS:-}" = "windows" ] && command -v cygpath >/dev/null 2>&1; then
@@ -45,13 +46,16 @@ to_github_path() {
 
 # curl wrapper that adds the GitHub token when available. Branching avoids
 # expanding a possibly-empty array under `set -u` on older bash (macOS 3.2).
+# Five retries without --retry-delay back off 1, 2, 4, 8 and 16 seconds: the
+# release asset host has returned 504 for longer than the earlier three tries
+# two seconds apart, failing a job on a download that worked a minute later.
 gh_curl() {
   if [ -n "${INPUT_GITHUB_TOKEN:-}" ]; then
-    curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+    curl --fail --silent --show-error --location --retry 5 \
       -H "X-GitHub-Api-Version: 2022-11-28" \
       -H "Authorization: Bearer ${INPUT_GITHUB_TOKEN}" "$@"
   else
-    curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+    curl --fail --silent --show-error --location --retry 5 \
       -H "X-GitHub-Api-Version: 2022-11-28" "$@"
   fi
 }
@@ -109,10 +113,18 @@ resolve_version() {
   fi
 
   # Normalize: TAG keeps the leading v, NUM_VERSION drops it.
-  case "$requested" in
-    v*) TAG="$requested"          ; NUM_VERSION="${requested#v}" ;;
-    *)  TAG="v${requested}"       ; NUM_VERSION="$requested"     ;;
-  esac
+  local num="${requested#v}"
+
+  # atago tags are vMAJOR.MINOR.PATCH with an optional pre-release or build
+  # suffix. Anything else (vv0.1.0, V0.1.0, Latest, 0.1) would otherwise be
+  # turned into a tag that only fails later as a 404 for an asset nobody asked
+  # for, and must not put arbitrary text into the download URL.
+  local semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+  [[ "$num" =~ $semver ]] \
+    || die "invalid version '${INPUT_VERSION:-}': expected \"latest\", vX.Y.Z or X.Y.Z (for example v0.1.0)"
+
+  TAG="v${num}"
+  NUM_VERSION="$num"
 }
 
 # ---------------------------------------------------------------------------
@@ -183,8 +195,10 @@ extract_archive() {
       elif command -v pwsh >/dev/null 2>&1 || command -v powershell >/dev/null 2>&1; then
         local ps
         ps="$(command -v pwsh || command -v powershell)"
+        # PowerShell cannot open Git Bash paths such as /tmp/x, so pass the
+        # native form; images without unzip reach this branch.
         "$ps" -NoProfile -NonInteractive -Command \
-          "Expand-Archive -Path '${archive}' -DestinationPath '${dest}' -Force"
+          "Expand-Archive -Path '$(to_github_path "$archive")' -DestinationPath '$(to_github_path "$dest")' -Force"
       else
         die "cannot extract ${archive}: neither unzip nor PowerShell is available"
       fi
@@ -215,13 +229,21 @@ main() {
   trap 'rm -rf "${workdir:-}"' EXIT
 
   local archive_path="${workdir}/${archive_name}"
+  local checksums_path="${workdir}/checksums.txt"
+  # checksums.txt is fetched while the archive downloads rather than after it:
+  # each download is a request and a redirect to the asset host, and waiting
+  # for one before starting the other added those round trips to every job.
+  local checksums_pid=""
+  if [ "${INPUT_VERIFY_CHECKSUM:-true}" = "true" ]; then
+    gh_curl -o "$checksums_path" "${base_url}/checksums.txt" &
+    checksums_pid=$!
+  fi
   log "Downloading ${base_url}/${archive_name}"
   gh_curl -o "$archive_path" "${base_url}/${archive_name}" \
     || die "failed to download ${archive_name}. Does release ${TAG} exist with this OS/arch?"
 
-  if [ "${INPUT_VERIFY_CHECKSUM:-true}" = "true" ]; then
-    local checksums_path="${workdir}/checksums.txt"
-    gh_curl -o "$checksums_path" "${base_url}/checksums.txt" \
+  if [ -n "$checksums_pid" ]; then
+    wait "$checksums_pid" \
       || die "verify-checksum is enabled but checksums.txt could not be downloaded for ${TAG}"
     verify_checksum "$archive_path" "$checksums_path" "$archive_name"
   else
